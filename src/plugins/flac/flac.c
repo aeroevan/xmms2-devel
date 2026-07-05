@@ -36,6 +36,7 @@ typedef struct xmms_flac_data_St {
 	guint64 total_samples;
 
 	GString *buffer;
+	guint buffer_pos;
 } xmms_flac_data_t;
 
 /*
@@ -167,35 +168,52 @@ flac_callback_write (const FLAC__StreamDecoder *flacdecoder,
 	xmms_xform_t *xform = (xmms_xform_t *)client_data;
 	xmms_flac_data_t *data;
 	guint sample, channel;
-	guint8 packed;
-	guint16 packed16;
-	guint32 packed32;
+	guint bytes_per_sample;
+	gsize old_len;
+	guint8 *out;
 
 	data = xmms_xform_private_data_get (xform);
 
-	for (sample = 0; sample < frame->header.blocksize; sample++) {
-		for (channel = 0; channel < frame->header.channels; channel++) {
-			switch (data->bits_per_sample) {
-				case 8:
-					packed = (guint8)buffer[channel][sample];
-					g_string_append_len (data->buffer, (gchar *) &packed, 1);
-					break;
-				case 16:
-					packed16 = (guint16)buffer[channel][sample];
-					g_string_append_len (data->buffer, (gchar *) &packed16, 2);
-					break;
-				case 24:
-					packed32 = ((guint32)(buffer[channel][sample]) << 8);
-					g_string_append_len (data->buffer, (gchar *) &packed32, 4);
-					break;
-				case 32:
-					packed32 = ((guint32)buffer[channel][sample]);
-					g_string_append_len (data->buffer, (gchar *) &packed32, 4);
-					break;
-			}
-		}
+	switch (data->bits_per_sample) {
+		case 8:  bytes_per_sample = 1; break;
+		case 16: bytes_per_sample = 2; break;
+		case 24:
+		case 32: bytes_per_sample = 4; break;
+		default:
+			return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 	}
 
+	/* Grow the buffer once for the whole frame and pack the interleaved
+	 * samples directly into it, instead of a call (and realloc check) per
+	 * sample. */
+	old_len = data->buffer->len;
+	g_string_set_size (data->buffer, old_len + (gsize) frame->header.blocksize *
+	                   frame->header.channels * bytes_per_sample);
+	out = (guint8 *) data->buffer->str + old_len;
+
+	for (sample = 0; sample < frame->header.blocksize; sample++) {
+		for (channel = 0; channel < frame->header.channels; channel++) {
+			FLAC__int32 s = buffer[channel][sample];
+			switch (bytes_per_sample) {
+				case 1: {
+					*out = (guint8) s;
+					break;
+				}
+				case 2: {
+					guint16 v = (guint16) s;
+					memcpy (out, &v, 2);
+					break;
+				}
+				default: { /* 24- or 32-bit, both packed as 32-bit */
+					guint32 v = (data->bits_per_sample == 24)
+					          ? ((guint32) s << 8) : (guint32) s;
+					memcpy (out, &v, 4);
+					break;
+				}
+			}
+			out += bytes_per_sample;
+		}
+	}
 
 	return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
@@ -387,7 +405,6 @@ xmms_flac_init (xmms_xform_t *xform)
 	xmms_sample_format_t sample_fmt;
 	FLAC__bool retval;
 	FLAC__StreamDecoderInitStatus init_status;
-	gint filesize;
 	const gchar *metakey;
 
 	g_return_val_if_fail (xform, FALSE);
@@ -434,9 +451,8 @@ xmms_flac_init (xmms_xform_t *xform)
 	metakey = XMMS_MEDIALIB_ENTRY_PROPERTY_BITRATE;
 	xmms_xform_metadata_set_int (xform, metakey, (gint) data->bit_rate);
 
-	metakey = XMMS_MEDIALIB_ENTRY_PROPERTY_SIZE;
-	if (xmms_xform_metadata_get_int (xform, metakey, &filesize)) {
-		gint32 val = (gint32) data->total_samples / data->sample_rate * 1000;
+	if (data->sample_rate > 0 && data->total_samples > 0) {
+		gint32 val = (gint32) (data->total_samples * 1000 / data->sample_rate);
 
 		metakey = XMMS_MEDIALIB_ENTRY_PROPERTY_DURATION;
 		xmms_xform_metadata_set_int (xform, metakey, val);
@@ -484,18 +500,21 @@ static gint
 xmms_flac_read (xmms_xform_t *xform, xmms_sample_t *buf, gint len,
                 xmms_error_t *err)
 {
-	FLAC__StreamDecoderState state;
 	xmms_flac_data_t *data;
-	guint32 size;
+	guint avail, size;
 
 	g_return_val_if_fail (xform, FALSE);
+	g_return_val_if_fail (len > 0, 0);
 
 	data = xmms_xform_private_data_get (xform);
 	g_return_val_if_fail (data, FALSE);
 
-	size = MIN (data->buffer->len, len);
+	if (data->buffer_pos >= data->buffer->len) {
+		/* Everything buffered has been consumed; reuse the allocation
+		 * and decode the next frame into it. */
+		g_string_set_size (data->buffer, 0);
+		data->buffer_pos = 0;
 
-	if (size <= 0) {
 		if (!FLAC__stream_decoder_process_single (data->flacdecoder)) {
 			switch (FLAC__stream_decoder_get_state (data->flacdecoder)) {
 				case FLAC__STREAM_DECODER_END_OF_STREAM:
@@ -504,18 +523,19 @@ xmms_flac_read (xmms_xform_t *xform, xmms_sample_t *buf, gint len,
 					return -1;
 			}
 		}
+
+		if (data->buffer->len == 0 &&
+		    FLAC__stream_decoder_get_state (data->flacdecoder) ==
+		    FLAC__STREAM_DECODER_END_OF_STREAM) {
+			return 0;
+		}
 	}
 
-	state = FLAC__stream_decoder_get_state (data->flacdecoder);
+	avail = data->buffer->len - data->buffer_pos;
+	size = MIN (avail, (guint) len);
 
-	if (state == FLAC__STREAM_DECODER_END_OF_STREAM) {
-		return 0;
-	}
-
-	size = MIN (data->buffer->len, len);
-
-	memcpy (buf, data->buffer->str, size);
-	g_string_erase (data->buffer, 0, size);
+	memcpy (buf, data->buffer->str + data->buffer_pos, size);
+	data->buffer_pos += size;
 
 	return size;
 }
@@ -537,6 +557,12 @@ xmms_flac_seek (xmms_xform_t *xform, gint64 samples,
 		xmms_log_error ("Trying to seek past end of stream");
 		return -1;
 	}
+
+	/* Drop any decoded data buffered from before the seek. Clear before
+	 * seeking, since seek_absolute may deliver the landing frame through
+	 * the write callback. */
+	g_string_set_size (data->buffer, 0);
+	data->buffer_pos = 0;
 
 	res = FLAC__stream_decoder_seek_absolute (data->flacdecoder,
 	                                          (FLAC__uint64) samples);
