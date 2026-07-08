@@ -134,20 +134,17 @@ xmmsv_t *
 xmms_future_await (xmms_future_t *future, gint count)
 {
 	xmmsv_t *result, *entry;
-	GTimeVal timeout;
+	gint64 deadline;
 	gint i, entries;
 
 	g_mutex_lock (&future->mutex);
 
-	g_get_current_time (&timeout);
-	g_time_val_add (&timeout, future->timeout);
+	deadline = g_get_monotonic_time () + future->timeout;
 
 	while (xmmsv_list_get_size (future->result) < count) {
-		GTimeVal now;
 		gint64 end_time;
 
-		g_get_current_time (&now);
-		if (now.tv_sec >= timeout.tv_sec && now.tv_usec > timeout.tv_usec) {
+		if (g_get_monotonic_time () >= deadline) {
 			break;
 		}
 

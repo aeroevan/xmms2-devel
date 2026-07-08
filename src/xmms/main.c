@@ -577,13 +577,8 @@ main (int argc, char **argv)
 		exit (EXIT_FAILURE);
 	}
 	if (showhelp) {
-#if GLIB_CHECK_VERSION(2,14,0)
 		g_print ("%s", g_option_context_get_help (context, TRUE, NULL));
 		exit (EXIT_SUCCESS);
-#else
-		g_print ("Please use --help or -? for help\n");
-		exit (EXIT_FAILURE);
-#endif
 	}
 	g_option_context_free (context);
 

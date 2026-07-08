@@ -153,7 +153,6 @@ static gpointer
 xmms_mediainfo_reader_thread (gpointer data)
 {
 	GList *goal_format;
-	GTimeVal timeval;
 	xmms_stream_type_t *f;
 	guint num = 0;
 
@@ -221,11 +220,10 @@ xmms_mediainfo_reader_thread (gpointer data)
 			}
 		} else {
 			xmms_object_unref (xform);
-			g_get_current_time (&timeval);
 
 			xmms_medialib_entry_property_set_int (session, entry,
 			                                      XMMS_MEDIALIB_ENTRY_PROPERTY_ADDED,
-			                                      timeval.tv_sec);
+			                                      g_get_real_time () / G_USEC_PER_SEC);
 		}
 		xmms_medialib_session_commit (session);
 	}

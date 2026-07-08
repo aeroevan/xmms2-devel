@@ -155,7 +155,7 @@ rtsp_message_set_body (RTSPMessage * msg, guint8 * data, guint size)
   if (msg == NULL)
     return RTSP_EINVAL;
 
-  return rtsp_message_take_body (msg, g_memdup (data, size), size);
+  return rtsp_message_take_body (msg, g_memdup2 (data, size), size);
 }
 
 RTSPResult

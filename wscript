@@ -520,8 +520,14 @@ int main() { return 0; }
     # TODO: Add --no-mac-bundle in options ?
     conf.env.mac_bundle_enabled = Utils.unversioned_sys_platform() == 'darwin'
 
-    conf.check_cfg(package='glib-2.0', atleast_version='2.32.0',
+    conf.check_cfg(package='glib-2.0', atleast_version='2.68.0',
                    uselib_store='glib2', args='--cflags --libs')
+
+    # Enforce the GLib floor: warn when using APIs deprecated at or
+    # before 2.68, or introduced after it.
+    conf.env.append_value('DEFINES_glib2',
+                          ['GLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_68',
+                           'GLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_68'])
 
     # Valgrind can be used for debugging here and there, so lets check
     # it at top-level so each consumer don't have to bother.

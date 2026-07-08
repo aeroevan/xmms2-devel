@@ -337,19 +337,19 @@ run_performance_test (xmms_medialib_t *medialib, const gchar *name, xmmsv_t *con
 {
 	xmms_medialib_session_t *session;
 	xmms_error_t err;
-	GTimeVal t0, t1;
+	gint64 t0, t1;
 	guint64 duration;
 	xmmsv_t *ret;
 
 	session = xmms_medialib_session_begin (medialib);
 
-	g_get_current_time (&t0);
+	t0 = g_get_monotonic_time ();
 	ret = xmms_medialib_query (session, coll, specification, &err);
-	g_get_current_time (&t1);
+	t1 = g_get_monotonic_time ();
 
 	xmms_medialib_session_commit (session);
 
-	duration = (guint64)((t1.tv_sec - t0.tv_sec) * G_USEC_PER_SEC) + (t1.tv_usec - t0.tv_usec);
+	duration = t1 - t0;
 
 	if (format == FORMAT_PRETTY)
 		g_print ("* Test %s\n", name);

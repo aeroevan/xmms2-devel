@@ -204,7 +204,7 @@ xmms_avcodec_init (xmms_xform_t *xform)
 	                                  &tmpbuf, &tmpbuflen);
 
 	if (ret) {
-		data->extradata = g_memdup (tmpbuf, tmpbuflen);
+		data->extradata = g_memdup2 (tmpbuf, tmpbuflen);
 		data->extradata_size = tmpbuflen;
 	} else {
 		/* This should be a list of known formats that don't have a

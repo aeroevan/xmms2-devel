@@ -41,8 +41,8 @@ typedef struct xmms_waveout_data_St {
 	WAVEHDR *blocks;
 	gint current_block;
 	gint free_blocks;
-	GMutex *mutex;
-	GCond *cond;
+	GMutex mutex;
+	GCond cond;
 } xmms_waveout_data_t;
 
 
@@ -157,8 +157,8 @@ xmms_waveout_new (xmms_output_t *output)
 	data->free_blocks = NUM_BLOCKS;
 	data->current_block = 0;
 
-	data->mutex = g_mutex_new ();
-	data->cond = g_cond_new ();
+	g_mutex_init (&data->mutex);
+	g_cond_init (&data->cond);
 
 	xmms_output_private_data_set (output, data);
 
@@ -181,13 +181,8 @@ xmms_waveout_destroy (xmms_output_t *output)
 		g_free (data->blocks);
 	}
 
-	if (data->mutex) {
-		g_mutex_free (data->mutex);
-	}
-
-	if (data->cond) {
-		g_cond_free (data->cond);
-	}
+	g_mutex_clear (&data->mutex);
+	g_cond_clear (&data->cond);
 
 	g_free (data);
 }
@@ -315,11 +310,11 @@ xmms_waveout_write (xmms_output_t *output, gpointer buffer, gint len,
 		gint remain;
 
 		/* wait for free blocks */
-		g_mutex_lock (data->mutex);
+		g_mutex_lock (&data->mutex);
 		if (!data->free_blocks) {
-			g_cond_wait (data->cond, data->mutex);
+			g_cond_wait (&data->cond, &data->mutex);
 		}
-		g_mutex_unlock (data->mutex);
+		g_mutex_unlock (&data->mutex);
 
 		WAVEHDR *block = &data->blocks[data->current_block];
 		if (block->dwFlags & WHDR_PREPARED) {
@@ -358,9 +353,9 @@ xmms_waveout_write (xmms_output_t *output, gpointer buffer, gint len,
 			break;
 		}
 
-		g_mutex_lock (data->mutex);
+		g_mutex_lock (&data->mutex);
 		data->free_blocks--;
-		g_mutex_unlock (data->mutex);
+		g_mutex_unlock (&data->mutex);
 
 		data->current_block = (data->current_block + 1) % NUM_BLOCKS;
 		data->blocks[data->current_block].dwUser = 0;
@@ -475,9 +470,9 @@ xmms_waveout_buffer_bytes_get (xmms_output_t *output)
 	data = xmms_output_private_data_get (output);
 	g_return_val_if_fail (data, 0);
 
-	g_mutex_lock (data->mutex);
+	g_mutex_lock (&data->mutex);
 	ret = (NUM_BLOCKS - data->free_blocks) * (BLOCK_SIZE);
-	g_mutex_unlock (data->mutex);
+	g_mutex_unlock (&data->mutex);
 
 	return ret;
 }
@@ -493,9 +488,9 @@ on_block_done (HWAVEOUT hWaveOut,UINT uMsg,DWORD dwInstance,
 		return;
 	}
 
-	g_mutex_lock (data->mutex);
+	g_mutex_lock (&data->mutex);
 	data->free_blocks++;
-	g_mutex_unlock (data->mutex);
+	g_mutex_unlock (&data->mutex);
 
-	g_cond_signal (data->cond);
+	g_cond_signal (&data->cond);
 }

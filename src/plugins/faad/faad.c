@@ -216,7 +216,7 @@ xmms_faad_init (xmms_xform_t *xform)
 			goto err;
 		}
 
-		copy = g_memdup (tmpbuf, tmpbuflen);
+		copy = g_memdup2 (tmpbuf, tmpbuflen);
 		bytes_read = NeAACDecInit2 (data->decoder, copy, tmpbuflen,
 		                           &samplerate, &channels);
 		g_free (copy);
@@ -388,7 +388,7 @@ xmms_faad_get_framesize (xmms_xform_t *xform) {
 		xmms_log_error ("ERROR: Cannot get AAC decoder config, but filetype is FAAD_TYPE_MP4!");
 		return 0;
 	}
-	copy = g_memdup (tmpbuf, tmpbuflen);
+	copy = g_memdup2 (tmpbuf, tmpbuflen);
 	if ((signed char)NeAACDecAudioSpecificConfig (copy, tmpbuflen, &mp4ASC) < 0) {
 		/* FIXME: That function ^^^ returns char. How can it signal errors when
 		 * char is unsigned?!

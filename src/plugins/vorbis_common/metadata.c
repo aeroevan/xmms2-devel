@@ -94,12 +94,7 @@ handle_image_comment (xmms_xform_t *xform, const gchar *key,
 	guchar *pos, *end, *mime_data, *img_data;
 	gchar hash[33];
 
-#if GLIB_CHECK_VERSION(2,12,0)
 	value = g_base64_decode (encoded_value, &len);
-#else
-	/* TODO: Implement/backport base64 decoding */
-	return;
-#endif
 
 	pos = value;
 	end = value + len;
