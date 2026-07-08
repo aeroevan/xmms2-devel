@@ -54,10 +54,7 @@ typedef struct xmms_opus_data_St {
  * Function prototypes
  */
 
-static void xmms_opus_set_duration (xmms_xform_t *xform, guint dur);
-static gulong xmms_opus_op_read (OggOpusFile *of, gchar *buf, gint len,
-                                   gint bigendian, gint sampsize, gint signd,
-                                   gint *outbuf);
+static void xmms_opus_set_duration (xmms_xform_t *xform, ogg_int64_t samples);
 static gboolean xmms_opus_plugin_setup (xmms_xform_plugin_t *xform_plugin);
 static gint xmms_opus_read (xmms_xform_t *xform, xmms_sample_t *buf, gint len, xmms_error_t *err);
 static gboolean xmms_opus_init (xmms_xform_t *decoder);
@@ -227,7 +224,7 @@ xmms_opus_init (xmms_xform_t *xform)
 {
 	xmms_opus_data_t *data;
 	gint ret;
-	guint playtime;
+	ogg_int64_t total;
 	const gchar *metakey;
 
 	g_return_val_if_fail (xform, FALSE);
@@ -249,18 +246,19 @@ xmms_opus_init (xmms_xform_t *xform)
 		return FALSE;
 	}
 
-	playtime = op_pcm_total (data->opusfile, -1) / 48000;
+	total = op_pcm_total (data->opusfile, -1);
 
-	if (playtime != OP_EINVAL) {
+	if (total >= 0) {
 		gint filesize;
 
 		metakey = XMMS_MEDIALIB_ENTRY_PROPERTY_SIZE;
 		if (xmms_xform_metadata_get_int (xform, metakey, &filesize)) {
-			xmms_opus_set_duration (xform, playtime);
+			xmms_opus_set_duration (xform, total);
 		}
 	}
 
 	xmms_opus_read_metadata (xform, data);
+	data->current = op_current_link (data->opusfile);
 
 	/*
 	xmms_xform_outdata_type_add (xform,
@@ -302,10 +300,9 @@ xmms_opus_read (xmms_xform_t *xform, gpointer buf, gint len,
 	data = xmms_xform_private_data_get (xform);
 	g_return_val_if_fail (data, -1);
 
-	ret = xmms_opus_op_read (data->opusfile, (gchar *) buf, len,
-	                           G_BYTE_ORDER == G_BIG_ENDIAN,
-	                           xmms_sample_size_get (XMMS_SAMPLE_FORMAT_S16),
-	                           1, &c);
+	do {
+		ret = op_read (data->opusfile, (opus_int16 *) buf, len / 2, &c);
+	} while (ret == OP_HOLE);
 
 	if (ret < 0) {
 		return -1;
@@ -316,7 +313,7 @@ xmms_opus_read (xmms_xform_t *xform, gpointer buf, gint len,
 		data->current = c;
 	}
 
-	return ret;
+	return ret * data->channels * 2;
 }
 
 static gint64
@@ -342,29 +339,8 @@ xmms_opus_seek (xmms_xform_t *xform, gint64 samples,
 }
 
 static void
-xmms_opus_set_duration (xmms_xform_t *xform, guint dur)
+xmms_opus_set_duration (xmms_xform_t *xform, ogg_int64_t samples)
 {
 	xmms_xform_metadata_set_int (xform, XMMS_MEDIALIB_ENTRY_PROPERTY_DURATION,
-	                             dur * 1000);
-}
-
-static gulong
-xmms_opus_op_read (OggOpusFile *of, gchar *buf, gint len, gint bigendian,
-                     gint sampsize, gint signd, gint *outbuf)
-{
-	gulong ret;
-	int channels;
-
-	channels = op_channel_count (of, -1);
-
-	do {								 /* FIXME buffer len / sample size */
-		//ret = op_read_float (of, (float *)buf, len / sizeof(float), outbuf);
-		ret = op_read (of, (opus_int16 *)buf, len / 2, outbuf);
-	} while (ret == OP_HOLE);
-
-	/* FIXME bytes from samples_read * channels * sample size */
-	//ret = ret * channels * sizeof(float);
-	ret = ret * channels * 2;
-
-	return ret;
+	                             samples * 1000 / 48000);
 }
