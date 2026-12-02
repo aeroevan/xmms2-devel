@@ -305,14 +305,14 @@ int32_t mp4ff_parse_tag(mp4ff_t *f, const uint8_t parent_atom_type, const int32_
 						}
 						done = 1;
 					}
-				} else
+				} else if (subsize - header_size >= 8)
 				{
 					if (data) {free(data);data = NULL;}
 					data = mp4ff_read_string(f,(uint32_t)(subsize-(header_size+8)));
 					datalen = (uint32_t)(subsize-(header_size+8));
 				}
 			} else if (atom_type == ATOM_NAME) {
-				if (!done)
+				if (!done && (subsize - header_size >= 4))
 				{
 					mp4ff_read_char(f); /* version */
 					mp4ff_read_int24(f); /* flags */
