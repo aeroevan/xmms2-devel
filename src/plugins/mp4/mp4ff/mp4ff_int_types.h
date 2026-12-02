@@ -17,6 +17,7 @@ typedef unsigned long uint32_t;
 typedef signed __int64 int64_t;
 typedef unsigned __int64 uint64_t;
 
+#define UINT32_MAX 0xFFFFffffU
 #else
 
 #include <stdint.h>

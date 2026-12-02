@@ -158,6 +158,13 @@ uint16_t mp4ff_read_int16(mp4ff_t *f)
 
 char * mp4ff_read_string(mp4ff_t * f,uint32_t length)
 {
+	/* Avoid malloc(0) overflow. Otherwise crafted mp4 files can corrupt
+	 * memory on libcs where malloc(0) returns non-NULL (`glibc` for
+	 * example). */
+	if (length > UINT32_MAX - 1)
+	{
+		return 0;
+	}
 	char * str = malloc(length + 1);
 	if (str!=0)
 	{
