@@ -246,6 +246,8 @@ int32_t mp4ff_parse_tag(mp4ff_t *f, const uint8_t parent_atom_type, const int32_
     {
 		uint64_t destpos;
         subsize = mp4ff_atom_read_header(f, &atom_type, &header_size);
+        if (subsize == 0)
+            break;
 		destpos = mp4ff_position(f)+subsize-header_size;
 		if (!done)
 		{
