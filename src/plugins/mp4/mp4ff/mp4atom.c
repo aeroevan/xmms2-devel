@@ -239,7 +239,11 @@ uint64_t mp4ff_atom_read_header(mp4ff_t *f, uint8_t *atom_type, uint8_t *header_
 
     ret = mp4ff_read_data(f, atom_header, 8);
     if (ret != 8)
+    {
+        *atom_type = 0;
+        *header_size = 0;
         return 0;
+    }
 
     size = mp4ff_atom_get_size(atom_header);
     *header_size = 8;
