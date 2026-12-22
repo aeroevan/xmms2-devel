@@ -1,7 +1,7 @@
 from waftools.plugin import plugin
 
 def plugin_configure(conf):
-    conf.check_cfg(package="libpipewire-0.3", uselib_store="pipewire",
+    conf.check_cfg(package="libpipewire-0.3 >= 0.3.50", uselib_store="pipewire",
                    args="--cflags --libs")
 
 configure, build = plugin("pipewire", configure=plugin_configure,

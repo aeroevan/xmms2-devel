@@ -17,6 +17,9 @@
 #include <xmms/xmms_outputplugin.h>
 #include <xmms/xmms_log.h>
 
+#include <math.h>
+#include <string.h>
+
 #include <glib.h>
 
 #include <pipewire/pipewire.h>
@@ -25,22 +28,28 @@
 #include <spa/utils/result.h>
 
 /*
- * PipeWire is a pull driven audio system: it asks the client for data
- * from a realtime graph via the stream's process callback. XMMS2 already
- * provides a ring buffer that the decoding pipeline fills, so this plugin
- * uses the event driven (status) output model, just like the jack plugin:
- * a stream is connected up front with a fixed format, and the process
- * callback pulls converted samples out of XMMS2 with #xmms_output_read.
- * The XMMS2 converter takes care of adapting arbitrary input formats to
- * the single format we advertise.
+ * PipeWire is a pull driven audio system: it asks the client for data via
+ * the stream's process callback, which runs with the thread loop locked.
+ * XMMS2 provides a ring buffer that the decoding pipeline fills, but
+ * #xmms_output_read may block, and calls back into the output core (and from
+ * there into this plugin) on song changes and at end of stream. It must
+ * therefore never be called with the thread loop locked.
  *
- * The stream is connected without a fixed sample rate or channel count so
- * that PipeWire negotiates the sink's native values. They are reported back
- * through the param_changed callback and are then advertised to XMMS2, which
- * lets the converter resample and remix directly to the sink layout and
- * avoids a second conversion step inside PipeWire.
+ * So this plugin uses the event driven (status) output model with a feeder
+ * thread in between: the feeder pulls converted samples out of XMMS2 into a
+ * small FIFO, and the process callback only ever copies from that FIFO. For
+ * the same reason, the PipeWire callbacks never call into the output core;
+ * errors are handed over to the main loop.
  *
- * The stream is connected inactive and only activated while XMMS2 is
+ * Locking order: (XMMS2 output locks) > thread loop > fifo_mutex.
+ *
+ * XMMS2 can only convert to mono and stereo, so we always render stereo and
+ * leave it to PipeWire to map that to the sink's layout. The sample rate is
+ * negotiated: a first stream is connected without a rate to find out which
+ * one PipeWire prefers, and is then replaced by one with that rate fixed. The
+ * format advertised to XMMS2 thus stays valid if the sink changes later on.
+ *
+ * That stream is connected inactive and only activated while XMMS2 is
  * playing. An active stream keeps its node running, which keeps the sink
  * (and the underlying device) from going idle and suspending, so pushing
  * silence while paused or stopped would keep the audio hardware powered up
@@ -53,35 +62,71 @@
 
 #define XMMS_PIPEWIRE_DEFAULT_NAME "XMMS2"
 
-/* We render float samples to the graph; the rate and channel count are
- * negotiated with the sink (see above). These are only used if negotiation
- * does not report values in time. */
-#define XMMS_PIPEWIRE_FALLBACK_RATE     48000
-#define XMMS_PIPEWIRE_FALLBACK_CHANNELS 2
+/* Only used if negotiation does not report a rate in time. */
+#define XMMS_PIPEWIRE_FALLBACK_RATE 48000
 
-/* How long to wait for the sink format to be negotiated, in seconds. */
+#define XMMS_PIPEWIRE_CHANNELS 2
+#define XMMS_PIPEWIRE_STRIDE \
+	((gint) sizeof (xmms_samplefloat_t) * XMMS_PIPEWIRE_CHANNELS)
+
+/* How long to wait for the sample rate to be negotiated, in seconds. */
 #define XMMS_PIPEWIRE_NEGOTIATE_TIMEOUT 5
+
+/* Number of bytes the feeder reads at a time. */
+#define XMMS_PIPEWIRE_CHUNK 4096
+
+/* The most we hand to PipeWire at once; its largest default quantum. */
+#define XMMS_PIPEWIRE_MAX_REQUEST (8192 * XMMS_PIPEWIRE_STRIDE)
+
+/* The feeder tries to keep twice the last request in the FIFO, but at least
+ * the minimum fill. */
+#define XMMS_PIPEWIRE_MIN_FILL (4096 * XMMS_PIPEWIRE_STRIDE)
+#define XMMS_PIPEWIRE_FIFO_SIZE \
+	(2 * XMMS_PIPEWIRE_MAX_REQUEST + XMMS_PIPEWIRE_CHUNK)
 
 /*
  * Type definitions
  */
 
 typedef struct {
+	xmms_output_t *output;
+
+	/* The members below are guarded by the thread loop lock. */
 	struct pw_thread_loop *loop;
 	struct pw_stream *stream;
 
-	gint stride;
-
-	/* Sample rate and channel count negotiated with the sink; samplerate
-	 * is 0 until param_changed reports the format. Guarded by the thread
-	 * loop while negotiating. */
+	/* Negotiated sample rate, 0 until it is known. */
 	gint samplerate;
-	gint channels;
+
+	/* The stream is unusable and has to be connected again. */
+	gboolean lost;
+	/* An error was reported while waiting for negotiation. */
 	gboolean error;
+	/* The stored volume was applied to the current stream. */
+	gboolean volume_applied;
 
+	/* Main loop source that stops playback after an error. */
+	GSource *stop_source;
+
+	/* Accessed atomically. */
+	gint volume;
+
+	GThread *feeder;
+
+	/* The members below are guarded by fifo_mutex. */
+	GMutex fifo_mutex;
+	GCond fifo_cond;
+	guint8 *fifo;
+	gint fifo_pos;
+	gint fifo_fill;
+	gint fifo_target;
+	/* Bumped to make the feeder drop data it is currently reading. */
+	guint fifo_serial;
+	/* XMMS2 is playing, so the feeder should read. */
 	gboolean running;
-
-	guint volume;
+	/* End of stream was reached; play what is left in the FIFO. */
+	gboolean draining;
+	gboolean quit;
 } xmms_pipewire_data_t;
 
 /*
@@ -94,20 +139,25 @@ static void xmms_pipewire_destroy (xmms_output_t *output);
 static gboolean xmms_pipewire_status (xmms_output_t *output,
                                       xmms_playback_status_t status);
 static void xmms_pipewire_flush (xmms_output_t *output);
+static guint xmms_pipewire_latency_get (xmms_output_t *output);
 static gboolean xmms_pipewire_volume_set (xmms_output_t *output,
                                           const gchar *channel, guint volume);
 static gboolean xmms_pipewire_volume_get (xmms_output_t *output,
                                           const gchar **names, guint *values,
                                           guint *num_channels);
 
-static gboolean xmms_pipewire_connect (xmms_output_t *output);
+static gboolean xmms_pipewire_connect (xmms_pipewire_data_t *data);
+static void xmms_pipewire_disconnect (xmms_pipewire_data_t *data);
 static void xmms_pipewire_apply_volume (xmms_pipewire_data_t *data);
-static void xmms_pipewire_set_running (xmms_pipewire_data_t *data,
-                                       gboolean running);
+static void xmms_pipewire_cancel_stop (xmms_pipewire_data_t *data);
+static gpointer xmms_pipewire_feeder (gpointer arg);
 
 static void xmms_pipewire_on_process (void *userdata);
+static void xmms_pipewire_on_drained (void *userdata);
 static void xmms_pipewire_on_param_changed (void *userdata, uint32_t id,
                                             const struct spa_pod *param);
+static void xmms_pipewire_on_control_info (void *userdata, uint32_t id,
+                                           const struct pw_stream_control *control);
 static void xmms_pipewire_on_state_changed (void *userdata,
                                             enum pw_stream_state old,
                                             enum pw_stream_state state,
@@ -116,8 +166,10 @@ static void xmms_pipewire_on_state_changed (void *userdata,
 static const struct pw_stream_events stream_events = {
 	PW_VERSION_STREAM_EVENTS,
 	.state_changed = xmms_pipewire_on_state_changed,
+	.control_info = xmms_pipewire_on_control_info,
 	.param_changed = xmms_pipewire_on_param_changed,
 	.process = xmms_pipewire_on_process,
+	.drained = xmms_pipewire_on_drained,
 };
 
 /*
@@ -139,6 +191,7 @@ xmms_pipewire_plugin_setup (xmms_output_plugin_t *plugin)
 	methods.destroy = xmms_pipewire_destroy;
 	methods.status = xmms_pipewire_status;
 	methods.flush = xmms_pipewire_flush;
+	methods.latency_get = xmms_pipewire_latency_get;
 	methods.volume_set = xmms_pipewire_volume_set;
 	methods.volume_get = xmms_pipewire_volume_get;
 
@@ -159,102 +212,134 @@ xmms_pipewire_plugin_setup (xmms_output_plugin_t *plugin)
  * Member functions
  */
 
+static void
+xmms_pipewire_data_free (xmms_pipewire_data_t *data)
+{
+	if (data->feeder) {
+		g_mutex_lock (&data->fifo_mutex);
+		data->quit = TRUE;
+		g_cond_signal (&data->fifo_cond);
+		g_mutex_unlock (&data->fifo_mutex);
+		g_thread_join (data->feeder);
+	}
+
+	if (data->loop) {
+		pw_thread_loop_stop (data->loop);
+		xmms_pipewire_disconnect (data);
+		xmms_pipewire_cancel_stop (data);
+		pw_thread_loop_destroy (data->loop);
+	}
+
+	pw_deinit ();
+
+	g_cond_clear (&data->fifo_cond);
+	g_mutex_clear (&data->fifo_mutex);
+	g_free (data->fifo);
+	g_free (data);
+}
+
 static gboolean
 xmms_pipewire_new (xmms_output_t *output)
 {
 	xmms_pipewire_data_t *data;
 	xmms_config_property_t *cv;
+	gboolean ok;
 
 	g_return_val_if_fail (output, FALSE);
 
 	data = g_new0 (xmms_pipewire_data_t, 1);
-
-	data->samplerate = 0; /* filled in once negotiated with the sink */
-	data->channels = 0;
+	data->output = output;
 
 	cv = xmms_output_config_lookup (output, "volume");
-	data->volume = xmms_config_property_get_int (cv);
+	data->volume = CLAMP (xmms_config_property_get_int (cv), 0, 100);
+
+	g_mutex_init (&data->fifo_mutex);
+	g_cond_init (&data->fifo_cond);
+	data->fifo = g_malloc (XMMS_PIPEWIRE_FIFO_SIZE);
+	data->fifo_target = XMMS_PIPEWIRE_MIN_FILL;
 
 	pw_init (NULL, NULL);
 
 	data->loop = pw_thread_loop_new ("xmms2-pipewire", NULL);
 	if (!data->loop) {
 		xmms_log_error ("Could not create PipeWire thread loop");
-		pw_deinit ();
-		g_free (data);
+		xmms_pipewire_data_free (data);
 		return FALSE;
 	}
-
-	xmms_output_private_data_set (output, data);
-
-	if (!xmms_pipewire_connect (output)) {
-		pw_thread_loop_destroy (data->loop);
-		pw_deinit ();
-		g_free (data);
-		xmms_output_private_data_set (output, NULL);
-		return FALSE;
-	}
-
-	/* Start the loop and wait for the sink format to be negotiated. The
-	 * rate and channel count arrive asynchronously through param_changed. */
-	pw_thread_loop_lock (data->loop);
 
 	if (pw_thread_loop_start (data->loop) < 0) {
 		xmms_log_error ("Could not start PipeWire thread loop");
-		pw_thread_loop_unlock (data->loop);
-		pw_stream_destroy (data->stream);
-		pw_thread_loop_destroy (data->loop);
-		pw_deinit ();
-		g_free (data);
-		xmms_output_private_data_set (output, NULL);
+		xmms_pipewire_data_free (data);
 		return FALSE;
 	}
 
-	while (data->samplerate == 0 && !data->error) {
+	pw_thread_loop_lock (data->loop);
+
+	/* Find out the preferred sample rate, which arrives asynchronously
+	 * through param_changed. */
+	ok = xmms_pipewire_connect (data);
+	while (ok && data->samplerate == 0 && !data->error && !data->lost) {
 		if (pw_thread_loop_timed_wait (data->loop,
 		                               XMMS_PIPEWIRE_NEGOTIATE_TIMEOUT) != 0)
 			break;
 	}
 
-	pw_thread_loop_unlock (data->loop);
+	/* An error that doesn't affect the stream itself, such as there being
+	 * no sink at the moment, is not fatal. */
+	ok = ok && !data->lost;
+	if (ok) {
+		if (data->samplerate == 0) {
+			data->samplerate = XMMS_PIPEWIRE_FALLBACK_RATE;
+			xmms_log_info ("Sample rate not negotiated, using %d Hz",
+			               data->samplerate);
+		}
 
-	if (data->samplerate == 0) {
-		data->samplerate = XMMS_PIPEWIRE_FALLBACK_RATE;
-		data->channels = XMMS_PIPEWIRE_FALLBACK_CHANNELS;
-		data->stride = sizeof (xmms_samplefloat_t) * data->channels;
-		xmms_log_info ("Sink format not negotiated, advertising %d Hz, %d ch",
-		               data->samplerate, data->channels);
+		/* Now connect with the rate fixed. */
+		ok = xmms_pipewire_connect (data);
 	}
 
-	/* Apply the stored volume now that the channel count is known. */
-	xmms_pipewire_apply_volume (data);
+	pw_thread_loop_unlock (data->loop);
 
+	if (!ok) {
+		xmms_pipewire_data_free (data);
+		return FALSE;
+	}
+
+	xmms_output_private_data_set (output, data);
 	xmms_output_format_add (output, XMMS_SAMPLE_FORMAT_FLOAT,
-	                        data->channels, data->samplerate);
+	                        XMMS_PIPEWIRE_CHANNELS, data->samplerate);
+
+	data->feeder = g_thread_new ("x2 pw feeder", xmms_pipewire_feeder, data);
 
 	return TRUE;
 }
 
+/*
+ * Connect a new stream, replacing the current one if there is any. If the
+ * sample rate is not known yet it is left for PipeWire to choose. Must be
+ * called with the thread loop locked.
+ */
 static gboolean
-xmms_pipewire_connect (xmms_output_t *output)
+xmms_pipewire_connect (xmms_pipewire_data_t *data)
 {
-	xmms_pipewire_data_t *data;
 	xmms_config_property_t *cv;
 	const gchar *name, *target;
 	struct pw_properties *props;
+	struct spa_audio_info_raw info;
 	const struct spa_pod *params[1];
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
+	enum pw_stream_flags flags;
 	int res;
 
-	data = xmms_output_private_data_get (output);
+	xmms_pipewire_disconnect (data);
 
-	cv = xmms_output_config_lookup (output, "name");
+	cv = xmms_output_config_lookup (data->output, "name");
 	name = xmms_config_property_get_string (cv);
 	if (!name || *name == '\0')
 		name = XMMS_PIPEWIRE_DEFAULT_NAME;
 
-	cv = xmms_output_config_lookup (output, "target");
+	cv = xmms_output_config_lookup (data->output, "target");
 	target = xmms_config_property_get_string (cv);
 	if (target && *target == '\0')
 		target = NULL;
@@ -269,36 +354,57 @@ xmms_pipewire_connect (xmms_output_t *output)
 		pw_properties_set (props, PW_KEY_TARGET_OBJECT, target);
 
 	data->stream = pw_stream_new_simple (pw_thread_loop_get_loop (data->loop),
-	                                      name, props, &stream_events, output);
+	                                     name, props, &stream_events, data);
 	if (!data->stream) {
 		xmms_log_error ("Could not create PipeWire stream");
 		return FALSE;
 	}
 
-	/* Leave the rate and channel count unset (0) so they are omitted from
-	 * the offered format and PipeWire negotiates the sink's native values;
-	 * they are read back in param_changed. */
-	params[0] = spa_format_audio_raw_build (
-		&b, SPA_PARAM_EnumFormat,
-		&SPA_AUDIO_INFO_RAW_INIT (.format = SPA_AUDIO_FORMAT_F32));
+	spa_zero (info);
+	info.format = SPA_AUDIO_FORMAT_F32;
+	info.rate = data->samplerate;
+	info.channels = XMMS_PIPEWIRE_CHANNELS;
+	info.position[0] = SPA_AUDIO_CHANNEL_FL;
+	info.position[1] = SPA_AUDIO_CHANNEL_FR;
+	params[0] = spa_format_audio_raw_build (&b, SPA_PARAM_EnumFormat, &info);
 
-	/* Connect inactive: the format is still negotiated (the stream settles
-	 * in the paused state), but the node is not run until playback starts,
-	 * so an idle daemon lets the sink suspend. */
+	/* Connect inactive, so that the node is not run until playback starts
+	 * and an idle daemon lets the sink suspend. The format of an inactive
+	 * stream isn't negotiated though, so the short-lived stream used to find
+	 * out the sample rate has to be active. */
+	flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
+	if (data->samplerate != 0)
+		flags |= PW_STREAM_FLAG_INACTIVE;
+
 	res = pw_stream_connect (data->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
-	                         PW_STREAM_FLAG_AUTOCONNECT |
-	                         PW_STREAM_FLAG_INACTIVE |
-	                         PW_STREAM_FLAG_MAP_BUFFERS,
-	                         params, 1);
+	                         flags, params, 1);
 	if (res < 0) {
 		xmms_log_error ("Could not connect PipeWire stream: %s",
 		                spa_strerror (res));
-		pw_stream_destroy (data->stream);
-		data->stream = NULL;
+		xmms_pipewire_disconnect (data);
 		return FALSE;
 	}
 
 	return TRUE;
+}
+
+/*
+ * Destroy the stream, if any. Must be called with the thread loop locked or
+ * stopped.
+ */
+static void
+xmms_pipewire_disconnect (xmms_pipewire_data_t *data)
+{
+	struct pw_stream *stream = data->stream;
+
+	/* Clear this first, so that the callbacks ignore the state changes. */
+	data->stream = NULL;
+	data->lost = FALSE;
+	data->error = FALSE;
+	data->volume_applied = FALSE;
+
+	if (stream)
+		pw_stream_destroy (stream);
 }
 
 static void
@@ -310,84 +416,139 @@ xmms_pipewire_destroy (xmms_output_t *output)
 	data = xmms_output_private_data_get (output);
 	g_return_if_fail (data);
 
-	if (data->loop)
-		pw_thread_loop_stop (data->loop);
-
-	if (data->stream) {
-		pw_stream_destroy (data->stream);
-		data->stream = NULL;
-	}
-
-	if (data->loop) {
-		pw_thread_loop_destroy (data->loop);
-		data->loop = NULL;
-	}
-
-	pw_deinit ();
-
-	g_free (data);
+	xmms_pipewire_data_free (data);
+	xmms_output_private_data_set (output, NULL);
 }
 
 /*
- * Apply the currently stored volume to the connected stream. Must be called
- * without the thread loop locked; it takes the lock itself.
+ * Apply the stored volume to the stream. Must be called with the thread loop
+ * locked.
  */
 static void
 xmms_pipewire_apply_volume (xmms_pipewire_data_t *data)
 {
-	float volumes[SPA_AUDIO_MAX_CHANNELS];
+	float volumes[XMMS_PIPEWIRE_CHANNELS];
 	float linear;
-	gint i, channels;
+	gint i;
 
-	if (!data->stream || data->channels <= 0)
-		return;
-
-	channels = MIN (data->channels, SPA_AUDIO_MAX_CHANNELS);
-
-	/* PipeWire's channel volumes use a cubic mapping. */
-	linear = data->volume / 100.0f;
-	for (i = 0; i < channels; i++)
+	/* PipeWire's channel volumes are linear, use a cubic mapping. */
+	linear = g_atomic_int_get (&data->volume) / 100.0f;
+	for (i = 0; i < XMMS_PIPEWIRE_CHANNELS; i++)
 		volumes[i] = linear * linear * linear;
 
-	pw_thread_loop_lock (data->loop);
+	data->volume_applied = TRUE;
 	pw_stream_set_control (data->stream, SPA_PROP_channelVolumes,
-	                       channels, volumes, 0);
-	pw_thread_loop_unlock (data->loop);
+	                       XMMS_PIPEWIRE_CHANNELS, volumes, 0);
 }
 
 /*
- * Start or stop pulling samples. Deactivating the stream stops the process
- * callback from being called at all, which lets PipeWire park the node and
- * eventually suspend the sink instead of running it on silence. Must be
- * called without the thread loop locked; it takes the lock itself.
+ * Throw away everything that is waiting to be played. Must be called with the
+ * thread loop locked.
  */
 static void
-xmms_pipewire_set_running (xmms_pipewire_data_t *data, gboolean running)
+xmms_pipewire_drop (xmms_pipewire_data_t *data)
 {
-	if (!data->stream) {
-		data->running = running;
-		return;
+	g_mutex_lock (&data->fifo_mutex);
+	data->fifo_pos = 0;
+	data->fifo_fill = 0;
+	data->draining = FALSE;
+	/* When called from the feeder (by a hotspot in xmms_output_read) the
+	 * data being read is already the new data, so keep that. */
+	if (g_thread_self () != data->feeder)
+		data->fifo_serial++;
+	g_cond_signal (&data->fifo_cond);
+	g_mutex_unlock (&data->fifo_mutex);
+
+	if (data->stream)
+		pw_stream_flush (data->stream, false);
+}
+
+static gboolean
+xmms_pipewire_start (xmms_pipewire_data_t *data)
+{
+	gboolean draining;
+
+	xmms_pipewire_cancel_stop (data);
+
+	if (!data->stream || data->lost) {
+		XMMS_DBG ("Reconnecting PipeWire stream");
+		if (!xmms_pipewire_connect (data))
+			return FALSE;
 	}
 
-	pw_thread_loop_lock (data->loop);
-	data->running = running;
-	pw_stream_set_active (data->stream, running);
-	pw_thread_loop_unlock (data->loop);
+	g_mutex_lock (&data->fifo_mutex);
+	draining = data->draining;
+	data->draining = FALSE;
+	g_mutex_unlock (&data->fifo_mutex);
+
+	/* Changing the active state also aborts a drain in progress. */
+	if (draining)
+		pw_stream_set_active (data->stream, false);
+
+	if (pw_stream_set_active (data->stream, true) < 0) {
+		xmms_log_error ("Could not activate PipeWire stream");
+		return FALSE;
+	}
+
+	g_mutex_lock (&data->fifo_mutex);
+	data->running = TRUE;
+	g_cond_signal (&data->fifo_cond);
+	g_mutex_unlock (&data->fifo_mutex);
+
+	return TRUE;
+}
+
+/*
+ * Deactivating the stream stops the process callback from being called at
+ * all, which lets PipeWire park the node and eventually suspend the sink
+ * instead of running it on silence.
+ */
+static void
+xmms_pipewire_stop (xmms_pipewire_data_t *data, gboolean drop)
+{
+	g_mutex_lock (&data->fifo_mutex);
+	data->running = FALSE;
+	g_mutex_unlock (&data->fifo_mutex);
+
+	if (data->stream)
+		pw_stream_set_active (data->stream, false);
+
+	if (drop)
+		xmms_pipewire_drop (data);
 }
 
 static gboolean
 xmms_pipewire_status (xmms_output_t *output, xmms_playback_status_t status)
 {
 	xmms_pipewire_data_t *data;
+	xmms_config_property_t *cv;
+	gboolean ret = TRUE;
 
 	g_return_val_if_fail (output, FALSE);
 	data = xmms_output_private_data_get (output);
 	g_return_val_if_fail (data, FALSE);
 
-	xmms_pipewire_set_running (data,
-	                           status == XMMS_PLAYBACK_STATUS_PLAY);
+	pw_thread_loop_lock (data->loop);
 
-	return TRUE;
+	if (status == XMMS_PLAYBACK_STATUS_PLAY) {
+		ret = xmms_pipewire_start (data);
+	} else if (status == XMMS_PLAYBACK_STATUS_PAUSE) {
+		cv = xmms_config_lookup ("output.flush_on_pause");
+		xmms_pipewire_stop (data, cv && xmms_config_property_get_int (cv));
+	} else if (g_thread_self () == data->feeder) {
+		/* xmms_output_read hit the end of the stream. The stream is
+		 * deactivated once everything has been played. */
+		g_mutex_lock (&data->fifo_mutex);
+		data->running = FALSE;
+		data->draining = TRUE;
+		g_mutex_unlock (&data->fifo_mutex);
+	} else {
+		xmms_pipewire_stop (data, TRUE);
+	}
+
+	pw_thread_loop_unlock (data->loop);
+
+	return ret;
 }
 
 static void
@@ -399,26 +560,105 @@ xmms_pipewire_flush (xmms_output_t *output)
 	data = xmms_output_private_data_get (output);
 	g_return_if_fail (data);
 
-	if (!data->stream)
-		return;
+	pw_thread_loop_lock (data->loop);
+	xmms_pipewire_drop (data);
+	pw_thread_loop_unlock (data->loop);
+}
+
+/*
+ * Number of bytes read from XMMS2 that have not been heard yet.
+ */
+static guint
+xmms_pipewire_latency_get (xmms_output_t *output)
+{
+	xmms_pipewire_data_t *data;
+	struct pw_time time;
+	gint64 frames = 0;
+	guint ret;
+
+	g_return_val_if_fail (output, 0);
+	data = xmms_output_private_data_get (output);
+	g_return_val_if_fail (data, 0);
 
 	pw_thread_loop_lock (data->loop);
-	pw_stream_flush (data->stream, false);
+
+	spa_zero (time);
+	if (data->stream &&
+	    pw_stream_get_time_n (data->stream, &time, sizeof (time)) == 0) {
+		/* The delay is in units of the graph rate, the others are in
+		 * samples of the stream. */
+		if (time.rate.denom != 0)
+			frames = time.delay * time.rate.num * data->samplerate /
+			         time.rate.denom;
+		frames += time.queued + time.buffered;
+		/* Guard against bogus values, 10 s is more than any device has. */
+		frames = CLAMP (frames, 0, 10 * (gint64) data->samplerate);
+	}
+
+	g_mutex_lock (&data->fifo_mutex);
+	ret = data->fifo_fill + frames * XMMS_PIPEWIRE_STRIDE;
+	g_mutex_unlock (&data->fifo_mutex);
+
 	pw_thread_loop_unlock (data->loop);
+
+	return ret;
+}
+
+/*
+ * Thread that moves samples from XMMS2 to the FIFO.
+ */
+static gpointer
+xmms_pipewire_feeder (gpointer arg)
+{
+	xmms_pipewire_data_t *data = arg;
+	gchar buf[XMMS_PIPEWIRE_CHUNK];
+	guint serial;
+	gint len, pos, cnt;
+
+	g_mutex_lock (&data->fifo_mutex);
+
+	while (!data->quit) {
+		if (!data->running || data->fifo_fill >= data->fifo_target) {
+			g_cond_wait (&data->fifo_cond, &data->fifo_mutex);
+			continue;
+		}
+
+		serial = data->fifo_serial;
+		g_mutex_unlock (&data->fifo_mutex);
+
+		/* May block, and may call our status and flush methods. */
+		len = xmms_output_read (data->output, buf, sizeof (buf));
+
+		g_mutex_lock (&data->fifo_mutex);
+
+		if (len <= 0 || serial != data->fifo_serial)
+			continue;
+
+		/* There is always room for a chunk beyond the target. */
+		pos = (data->fifo_pos + data->fifo_fill) % XMMS_PIPEWIRE_FIFO_SIZE;
+		cnt = MIN (len, XMMS_PIPEWIRE_FIFO_SIZE - pos);
+		memcpy (data->fifo + pos, buf, cnt);
+		memcpy (data->fifo, buf + cnt, len - cnt);
+		data->fifo_fill += len;
+	}
+
+	g_mutex_unlock (&data->fifo_mutex);
+
+	return NULL;
 }
 
 static void
 xmms_pipewire_on_process (void *userdata)
 {
-	xmms_output_t *output = (xmms_output_t *) userdata;
-	xmms_pipewire_data_t *data;
+	xmms_pipewire_data_t *data = userdata;
 	struct pw_buffer *pwb;
-	struct spa_buffer *buf;
+	struct spa_data *d;
 	guint8 *dst;
-	gint n_frames, want, got = 0;
+	gint want, got = 0, cnt;
+	guint64 n_frames;
+	gboolean drained;
 
-	data = xmms_output_private_data_get (output);
-	if (!data || !data->stream || data->stride <= 0)
+	if (!data->stream)
 		return;
 
 	pwb = pw_stream_dequeue_buffer (data->stream);
@@ -427,102 +667,181 @@ xmms_pipewire_on_process (void *userdata)
 		return;
 	}
 
-	buf = pwb->buffer;
-	dst = buf->datas[0].data;
+	d = &pwb->buffer->datas[0];
+	dst = d->data;
 	if (!dst) {
 		pw_stream_queue_buffer (data->stream, pwb);
 		return;
 	}
 
-	n_frames = buf->datas[0].maxsize / data->stride;
+	n_frames = MIN (d->maxsize, XMMS_PIPEWIRE_MAX_REQUEST) / XMMS_PIPEWIRE_STRIDE;
 	if (pwb->requested)
-		n_frames = MIN ((guint64) n_frames, pwb->requested);
+		n_frames = MIN (n_frames, pwb->requested);
+	want = n_frames * XMMS_PIPEWIRE_STRIDE;
 
-	want = n_frames * data->stride;
+	g_mutex_lock (&data->fifo_mutex);
 
-	/* When playing, pull converted samples from XMMS2. The read blocks
-	 * only until data is available or end of stream is reached, at which
-	 * point it returns a short count and drives the transition to stop. */
-	if (data->running) {
-		got = xmms_output_read (output, (gchar *) dst, want);
-		if (got < 0)
-			got = 0;
+	data->fifo_target = MAX (2 * want, XMMS_PIPEWIRE_MIN_FILL);
+
+	/* On underrun play silence until there is enough data again, rather
+	 * than chopping up what we have. */
+	if (data->fifo_fill >= want || data->draining) {
+		got = MIN (want, data->fifo_fill);
+		cnt = MIN (got, XMMS_PIPEWIRE_FIFO_SIZE - data->fifo_pos);
+		memcpy (dst, data->fifo + data->fifo_pos, cnt);
+		memcpy (dst + cnt, data->fifo, got - cnt);
+		data->fifo_pos = (data->fifo_pos + got) % XMMS_PIPEWIRE_FIFO_SIZE;
+		data->fifo_fill -= got;
 	}
 
-	/* Pad the remainder with silence on pause or underrun. */
-	if (got < want)
-		memset (dst + got, 0, want - got);
+	drained = data->draining && data->fifo_fill == 0;
+	g_cond_signal (&data->fifo_cond);
 
-	buf->datas[0].chunk->offset = 0;
-	buf->datas[0].chunk->stride = data->stride;
-	buf->datas[0].chunk->size = want;
+	g_mutex_unlock (&data->fifo_mutex);
+
+	memset (dst + got, 0, want - got);
+
+	d->chunk->offset = 0;
+	d->chunk->stride = XMMS_PIPEWIRE_STRIDE;
+	d->chunk->size = want;
+	pwb->size = n_frames;
 
 	pw_stream_queue_buffer (data->stream, pwb);
+
+	/* That was the last buffer, get notified when it has been played. */
+	if (drained)
+		pw_stream_flush (data->stream, true);
+}
+
+static void
+xmms_pipewire_on_drained (void *userdata)
+{
+	xmms_pipewire_data_t *data = userdata;
+	gboolean draining;
+
+	g_mutex_lock (&data->fifo_mutex);
+	draining = data->draining;
+	data->draining = FALSE;
+	g_mutex_unlock (&data->fifo_mutex);
+
+	/* Playback may have been started again in the meantime. */
+	if (data->stream && draining)
+		pw_stream_set_active (data->stream, false);
 }
 
 static void
 xmms_pipewire_on_param_changed (void *userdata, uint32_t id,
                                 const struct spa_pod *param)
 {
-	xmms_output_t *output = (xmms_output_t *) userdata;
-	xmms_pipewire_data_t *data;
+	xmms_pipewire_data_t *data = userdata;
 	struct spa_audio_info_raw info;
 
-	if (!param || id != SPA_PARAM_Format)
-		return;
-
-	data = xmms_output_private_data_get (output);
-	if (!data)
+	if (!data->stream || !param || id != SPA_PARAM_Format)
 		return;
 
 	spa_zero (info);
-	if (spa_format_audio_raw_parse (param, &info) < 0 ||
-	    info.rate == 0 || info.channels == 0)
+	if (spa_format_audio_raw_parse (param, &info) < 0 || info.rate == 0)
 		return;
 
-	if (data->samplerate != 0 &&
-	    ((gint) info.rate != data->samplerate ||
-	     (gint) info.channels != data->channels)) {
-		/* XMMS2's pipeline is already fed at the previously negotiated
-		 * format, so a mid-stream change would force PipeWire to convert.
-		 * This is rare (the sink format changing during playback). */
-		xmms_log_info ("PipeWire renegotiated %u Hz/%u ch (was %d Hz/%d ch)",
-		               info.rate, info.channels,
-		               data->samplerate, data->channels);
-		return;
-	}
-
-	/* Wake up new() which is waiting for the negotiated format. */
-	XMMS_DBG ("PipeWire negotiated sink format: %u Hz, %u ch",
+	XMMS_DBG ("PipeWire negotiated format: %u Hz, %u ch",
 	          info.rate, info.channels);
-	data->channels = info.channels;
-	data->stride = sizeof (xmms_samplefloat_t) * info.channels;
-	data->samplerate = info.rate;
-	pw_thread_loop_signal (data->loop, false);
+
+	/* Wake up new() which is waiting for the rate. */
+	if (data->samplerate == 0) {
+		data->samplerate = info.rate;
+		pw_thread_loop_signal (data->loop, false);
+	}
+}
+
+/*
+ * Pick up volume changes, including those made by other programs.
+ */
+static void
+xmms_pipewire_on_control_info (void *userdata, uint32_t id,
+                               const struct pw_stream_control *control)
+{
+	xmms_pipewire_data_t *data = userdata;
+	float linear = 0.0f;
+	gint volume;
+	guint i;
+
+	/* Before that we only get to see the defaults. */
+	if (!data->stream || !data->volume_applied)
+		return;
+
+	if (id != SPA_PROP_channelVolumes || control->n_values == 0)
+		return;
+
+	for (i = 0; i < control->n_values; i++)
+		linear = MAX (linear, control->values[i]);
+
+	volume = cbrtf (linear) * 100.0f + 0.5f;
+	g_atomic_int_set (&data->volume, CLAMP (volume, 0, 100));
+}
+
+static gboolean
+xmms_pipewire_stop_playback (gpointer output)
+{
+	xmms_output_set_error (output, NULL);
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Must be called with the thread loop locked or stopped.
+ */
+static void
+xmms_pipewire_cancel_stop (xmms_pipewire_data_t *data)
+{
+	if (data->stop_source) {
+		g_source_destroy (data->stop_source);
+		g_source_unref (data->stop_source);
+		data->stop_source = NULL;
+	}
 }
 
 static void
 xmms_pipewire_on_state_changed (void *userdata, enum pw_stream_state old,
                                 enum pw_stream_state state, const char *error)
 {
-	xmms_output_t *output = (xmms_output_t *) userdata;
-	xmms_pipewire_data_t *data;
-	xmms_error_t err;
+	xmms_pipewire_data_t *data = userdata;
+	gboolean running;
 
-	data = xmms_output_private_data_get (output);
+	if (!data->stream)
+		return;
 
-	if (state == PW_STREAM_STATE_ERROR) {
-		xmms_log_error ("PipeWire stream error: %s",
-		                error ? error : "unknown");
-		xmms_error_set (&err, XMMS_ERROR_GENERIC,
-		                error ? error : "PipeWire stream error");
-		xmms_output_set_error (output, &err);
+	if (state == PW_STREAM_STATE_PAUSED && !data->volume_applied)
+		xmms_pipewire_apply_volume (data);
 
-		/* Unblock new() if it is still waiting for negotiation. */
-		if (data) {
-			data->error = TRUE;
-			pw_thread_loop_signal (data->loop, false);
-		}
+	/* The stream gets unconnected when the server goes away. */
+	if (state != PW_STREAM_STATE_ERROR &&
+	    state != PW_STREAM_STATE_UNCONNECTED)
+		return;
+
+	xmms_log_error ("PipeWire stream error: %s",
+	                error ? error : "disconnected");
+
+	/* Errors are also reported for problems that leave the stream itself
+	 * intact, in which case its actual state is a different one. */
+	data->error = TRUE;
+	if (pw_stream_get_state (data->stream, NULL) == state)
+		data->lost = TRUE;
+
+	/* Unblock new() if it is still waiting for negotiation. */
+	pw_thread_loop_signal (data->loop, false);
+
+	g_mutex_lock (&data->fifo_mutex);
+	running = data->running;
+	g_mutex_unlock (&data->fifo_mutex);
+
+	/* Changing the playback status takes locks that may be held by someone
+	 * waiting for the thread loop, so leave that to the main loop. */
+	if (running) {
+		xmms_pipewire_cancel_stop (data);
+		data->stop_source = g_idle_source_new ();
+		g_source_set_callback (data->stop_source, xmms_pipewire_stop_playback,
+		                       data->output, NULL);
+		g_source_attach (data->stop_source, NULL);
 	}
 }
 
@@ -541,8 +860,12 @@ xmms_pipewire_volume_set (xmms_output_t *output, const gchar *channel_name,
 	data = xmms_output_private_data_get (output);
 	g_return_val_if_fail (data, FALSE);
 
-	data->volume = volume;
-	xmms_pipewire_apply_volume (data);
+	pw_thread_loop_lock (data->loop);
+	g_atomic_int_set (&data->volume, volume);
+	/* Otherwise it is applied as soon as the stream is ready. */
+	if (data->stream && data->volume_applied)
+		xmms_pipewire_apply_volume (data);
+	pw_thread_loop_unlock (data->loop);
 
 	cv = xmms_output_config_lookup (output, "volume");
 	g_snprintf (buf, sizeof (buf), "%u", volume);
@@ -573,7 +896,7 @@ xmms_pipewire_volume_get (xmms_output_t *output, const gchar **names,
 	g_return_val_if_fail (values, FALSE);
 
 	names[0] = "master";
-	values[0] = data->volume;
+	values[0] = g_atomic_int_get (&data->volume);
 
 	return TRUE;
 }
