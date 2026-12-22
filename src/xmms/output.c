@@ -343,9 +343,9 @@ xmms_output_filler_state_nolock (xmms_output_t *output, xmms_output_filler_state
 	if (state == FILLER_QUIT || state == FILLER_STOP || state == FILLER_KILL) {
 		xmms_ringbuf_clear (output->filler_buffer);
 	}
-	if (state != FILLER_STOP) {
-		xmms_ringbuf_set_eos (output->filler_buffer, FALSE);
-	}
+	/* Don't leave setting EOS on stop to the filler thread: it may be stuck
+	 * reading from a stalled source, and readers would wait for it. */
+	xmms_ringbuf_set_eos (output->filler_buffer, state == FILLER_STOP);
 }
 
 static void
@@ -535,7 +535,13 @@ xmms_output_read (xmms_output_t *output, char *buffer, gint len)
 	xmms_ringbuf_wait_used (output->filler_buffer, len, &output->filler_mutex);
 	ret = xmms_ringbuf_read (output->filler_buffer, buffer, len);
 	if (ret == 0 && xmms_ringbuf_iseos (output->filler_buffer)) {
-		xmms_output_status_set (output, XMMS_PLAYBACK_STATUS_STOP);
+		/* If playback was stopped by someone else there is nothing left to
+		 * do. Don't touch status_mutex then: xmms_output_plugin_switch
+		 * holds it while waiting for the thread calling us to finish.
+		 * It stops the filler (taking filler_mutex) after setting the
+		 * status, so the status we see here is up to date. */
+		if (output->status != XMMS_PLAYBACK_STATUS_STOP)
+			xmms_output_status_set (output, XMMS_PLAYBACK_STATUS_STOP);
 		g_mutex_unlock (&output->filler_mutex);
 		return -1;
 	}
@@ -866,6 +872,12 @@ xmms_output_destroy (xmms_object_t *object)
 
 	xmms_output_filler_state (output, FILLER_QUIT);
 	g_thread_join (output->filler_thread);
+
+	/* Nothing will be written anymore; release a reader that is still
+	 * waiting for data, since the plugin has to wait for it below. */
+	g_mutex_lock (&output->filler_mutex);
+	xmms_ringbuf_set_eos (output->filler_buffer, TRUE);
+	g_mutex_unlock (&output->filler_mutex);
 
 	if (output->plugin) {
 		xmms_output_plugin_method_destroy (output->plugin, output);
