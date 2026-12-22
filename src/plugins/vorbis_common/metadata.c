@@ -122,30 +122,45 @@ handle_image_comment (xmms_xform_t *xform, const gchar *key,
 
 	mime_len = decode_uint32 (&pos);
 	mime_data = pos;
+
+	/* The lengths can't be trusted, so compare them to what is left instead
+	 * of advancing first, which might even overflow the pointer. */
+	if (mime_len > (gsize) (end - pos)) {
+		XMMS_DBG ("Malformed picture comment");
+		goto finish;
+	}
+
 	pos += mime_len;
 
-	if (pos + sizeof (guint32) > end) {
+	if ((gsize) (end - pos) < sizeof (guint32)) {
 		XMMS_DBG ("Malformed picture comment");
 		goto finish;
 	}
 
 	desc_len = decode_uint32 (&pos);
+
+	if (desc_len > (gsize) (end - pos)) {
+		XMMS_DBG ("Malformed picture comment");
+		goto finish;
+	}
+
 	pos += desc_len;
+
+	/* the four fields skipped below and the image length */
+	if ((gsize) (end - pos) < 5 * sizeof (guint32)) {
+		XMMS_DBG ("Malformed picture comment");
+		goto finish;
+	}
 
 	decode_uint32 (&pos); /* width */
 	decode_uint32 (&pos); /* height */
 	decode_uint32 (&pos); /* depth */
 	decode_uint32 (&pos); /* indexed palette length */
 
-	if (pos + sizeof (guint32) > end) {
-		XMMS_DBG ("Malformed picture comment");
-		goto finish;
-	}
-
 	img_len = decode_uint32 (&pos);
 	img_data = pos;
 
-	if (img_data + img_len > end) {
+	if (img_len > (gsize) (end - pos)) {
 		XMMS_DBG ("Malformed picture comment");
 		goto finish;
 	}
